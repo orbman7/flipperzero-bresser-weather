@@ -1,0 +1,7 @@
+# ufbt / fbt build output
+build/
+dist/
+*.fap
+.ufbt/
+
+.vscode/compile_commands.json
