@@ -151,6 +151,18 @@ gcc -std=c11 -Wall -Wextra -Werror -O1 \
 /tmp/test_protocol
 ```
 
+## AI Usage Disclosure
+
+AI coding assistants were used during development to help
+implement UI features, refactor code, review code quality, expand host-side
+tests, and prepare documentation and Flipper App Catalog assets. All
+AI-assisted changes were reviewed, built, and tested on hardware by the project
+author, who remains responsible for the project, its behavior, and its licensing.
+
+The AI tools did not introduce telemetry, network services, or hidden data
+collection. AI-assisted contributions are distributed under the project's MIT
+License (see `LICENSE`).
+
 ## Credits
 
 * Protocol details and reference C implementation:
