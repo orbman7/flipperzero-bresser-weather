@@ -84,6 +84,7 @@ typedef struct {
 
     volatile int32_t last_rssi_dbm;
     volatile bool blink_on;
+    volatile uint8_t animation_step;
 
     FuriThread* rx_thread;
     volatile bool rx_running;
@@ -370,6 +371,7 @@ static void draw_main(Canvas* canvas, void* context) {
     uint8_t list_reading;
     bool radio_ok;
     bool blink_on;
+    uint8_t animation_step;
     int32_t last_rssi_dbm;
     Sensor visible[LIST_ROWS] = {0};
     bool visible_valid[LIST_ROWS] = {false};
@@ -381,6 +383,7 @@ static void draw_main(Canvas* canvas, void* context) {
     frames = app->frames_total;
     radio_ok = app->radio_ok;
     blink_on = app->blink_on;
+    animation_step = app->animation_step;
     last_rssi_dbm = app->last_rssi_dbm;
     if(selected >= LIST_ROWS) first = selected - (LIST_ROWS - 1);
     for(uint8_t row = 0; row < LIST_ROWS; ++row) {
@@ -410,7 +413,11 @@ static void draw_main(Canvas* canvas, void* context) {
     if(count == 0) {
         canvas_set_font(canvas, FontPrimary);
         if(radio_ok) {
-            canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignBottom, "Listening...");
+            char listening[16];
+            snprintf(listening, sizeof(listening), "Listening%.*s", animation_step % 4, "...");
+            uint16_t listen_w = canvas_string_width(canvas, "Listening...");
+            canvas_draw_str_aligned(
+                canvas, 64 - (int32_t)(listen_w / 2), 24, AlignLeft, AlignBottom, listening);
             canvas_set_font(canvas, FontSecondary);
             char rssi_line[32];
             snprintf(rssi_line, sizeof(rssi_line), "868.300 MHz   %ld dBm", (long)last_rssi_dbm);
@@ -958,6 +965,7 @@ static void refresh_timer_callback(void* context) {
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     app->last_rssi_dbm = rssi;
     app->blink_on = !app->blink_on;
+    app->animation_step = (uint8_t)((app->animation_step + 1) % 4);
     furi_mutex_release(app->mutex);
     refresh_view(app->view_main);
     refresh_view(app->view_detail);
