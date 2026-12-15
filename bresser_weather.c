@@ -20,6 +20,7 @@
 #define TAG "BresserWeather"
 
 #define SENSOR_MAX        8
+#define LIST_ROWS         4
 #define PENDING_FRAME_MAX 8
 #define STALE_MS          (10 * 60 * 1000)
 #define REFRESH_MS        500
@@ -283,7 +284,9 @@ static void format_list_value(const Sensor* sensor, uint8_t mode, char* out, siz
         if(sensor->rssi > -99.5f && sensor->rssi < 0.0f) {
             snprintf(out, size, "%s %3.0fdBm", batt, (double)sensor->rssi);
         } else if(sensor->rssi > -200.0f && sensor->rssi <= -99.5f) {
-            snprintf(out, size, "%s%4.0fdBm", batt, (double)sensor->rssi);
+            /* One-character battery flag keeps the spacing at <= -100 dBm. */
+            snprintf(
+                out, size, "%c %4.0fdBm", sensor->battery_ok ? 'O' : 'L', (double)sensor->rssi);
         } else {
             snprintf(out, size, "%s %3s%s", batt, "--", "dBm");
         }
@@ -362,9 +365,14 @@ static void draw_main(Canvas* canvas, void* context) {
     App* app = app_from_model(context);
     uint8_t count;
     uint8_t selected;
+    uint8_t first = 0;
     uint32_t frames;
     uint8_t list_reading;
     bool radio_ok;
+    bool blink_on;
+    int32_t last_rssi_dbm;
+    Sensor visible[LIST_ROWS] = {0};
+    bool visible_valid[LIST_ROWS] = {false};
 
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     count = app->sensor_count;
@@ -372,7 +380,17 @@ static void draw_main(Canvas* canvas, void* context) {
     list_reading = app->list_reading;
     frames = app->frames_total;
     radio_ok = app->radio_ok;
-    bool blink_on = app->blink_on;
+    blink_on = app->blink_on;
+    last_rssi_dbm = app->last_rssi_dbm;
+    if(selected >= LIST_ROWS) first = selected - (LIST_ROWS - 1);
+    for(uint8_t row = 0; row < LIST_ROWS; ++row) {
+        uint8_t index = first + row;
+        if(index >= count) break;
+        if(!app->sensors[index].used) continue;
+        visible[row] = app->sensors[index];
+        visible_valid[row] = true;
+    }
+    furi_mutex_release(app->mutex);
 
     canvas_clear(canvas);
     canvas_set_color(canvas, ColorBlack);
@@ -395,8 +413,7 @@ static void draw_main(Canvas* canvas, void* context) {
             canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignBottom, "Listening...");
             canvas_set_font(canvas, FontSecondary);
             char rssi_line[32];
-            snprintf(
-                rssi_line, sizeof(rssi_line), "868.300 MHz   %ld dBm", (long)app->last_rssi_dbm);
+            snprintf(rssi_line, sizeof(rssi_line), "868.300 MHz   %ld dBm", (long)last_rssi_dbm);
             canvas_draw_str_aligned(canvas, 64, 35, AlignCenter, AlignBottom, rssi_line);
             canvas_draw_str_aligned(
                 canvas, 64, 46, AlignCenter, AlignBottom, "Bresser 5-in-1 / 6-in-1");
@@ -404,15 +421,11 @@ static void draw_main(Canvas* canvas, void* context) {
             canvas_draw_str_aligned(canvas, 64, 36, AlignCenter, AlignBottom, "Radio init failed");
         }
     } else {
-        uint8_t first = 0;
-        if(selected >= 4) first = selected - 3;
         canvas_set_font(canvas, FontKeyboard);
-        for(uint8_t row = 0; row < 4; ++row) {
-            uint8_t index = first + row;
-            if(index >= count) break;
-            if(!app->sensors[index].used) continue;
+        for(uint8_t row = 0; row < LIST_ROWS; ++row) {
+            if(!visible_valid[row]) continue;
             draw_sensor_row(
-                canvas, &app->sensors[index], 20 + row * 10, index == selected, list_reading);
+                canvas, &visible[row], 20 + row * 10, (first + row) == selected, list_reading);
         }
     }
 
@@ -430,8 +443,6 @@ static void draw_main(Canvas* canvas, void* context) {
     if(blink_on) {
         canvas_draw_disc(canvas, 124, 58, 2);
     }
-
-    furi_mutex_release(app->mutex);
 }
 
 static int32_t sin_deg_q8(int32_t deg) {
@@ -698,8 +709,21 @@ static bool apply_reading(App* app, const BresserReading* reading, float rssi) {
     bool is_new = false;
     if(index == SENSOR_MAX) {
         if(app->sensor_count >= SENSOR_MAX) {
-            furi_mutex_release(app->mutex);
-            return false;
+            /* Keep the most recently heard sensors: evict the oldest entry. */
+            uint8_t evict = 0;
+            for(uint8_t i = 1; i < app->sensor_count; ++i) {
+                if(app->sensors[i].last_seen < app->sensors[evict].last_seen) evict = i;
+            }
+            if(evict + 1 < app->sensor_count) {
+                memmove(
+                    &app->sensors[evict],
+                    &app->sensors[evict + 1],
+                    (size_t)(app->sensor_count - evict - 1) * sizeof(Sensor));
+            }
+            app->sensor_count--;
+            memset(&app->sensors[app->sensor_count], 0, sizeof(Sensor));
+            if(app->selected > evict) app->selected--;
+            if(app->selected >= app->sensor_count) app->selected = app->sensor_count - 1;
         }
         index = app->sensor_count++;
         memset(&app->sensors[index], 0, sizeof(Sensor));
@@ -877,6 +901,7 @@ static uint8_t cc1101_rx_bytes_status(void) {
 }
 
 static void cc1101_read_rx_fifo(uint8_t* data, uint8_t size) {
+    furi_assert(size < 64);
     uint8_t tx[64] = {0};
     uint8_t rx[64] = {0};
     tx[0] = 0xFF; // FIFO, read, burst

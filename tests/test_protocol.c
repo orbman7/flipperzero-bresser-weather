@@ -14,6 +14,11 @@ static const uint8_t frame_5in1[BRESSER_PACKET_LEN] = {
     0x12, 0x11, 0xb9, 0x00, 0x00, 0x00, 0x10, 0x60, 0x00, 0x74, 0x82, 0x14, 0x00,
 };
 
+static const uint8_t frame_5in1_full[BRESSER_PACKET_LEN] = {
+    0xed, 0x93, 0x7f, 0xff, 0x0f, 0xff, 0xef, 0xb8, 0xfe, 0x7d, 0xbf, 0xff, 0xff,
+    0x12, 0x6c, 0x80, 0x00, 0xf0, 0x00, 0x10, 0x47, 0x01, 0x82, 0x40, 0x00, 0x00,
+};
+
 static uint16_t lfsr_digest16(const uint8_t* message, unsigned bytes, uint16_t gen, uint16_t key) {
     uint16_t sum = 0;
     for(unsigned k = 0; k < bytes; ++k) {
@@ -130,6 +135,76 @@ int main(void) {
     assert(proto == BresserProtocol6in1);
     assert(!(reading.fields & BresserFieldRain));
     assert(reading.fields & BresserFieldWind);
+
+    /* 6-in-1 sensor-type variants: temp/humidity data with type-specific flags. */
+    uint8_t type_frame[BRESSER_PACKET_LEN];
+
+    memcpy(type_frame, frame_6in1, sizeof(type_frame));
+    type_frame[6] = 0x20; /* thermo/hygro, channel 0, startup bit clear */
+    build_frame_from_body(type_frame);
+    proto = bresser_decode_packet(type_frame, &reading);
+    assert(proto == BresserProtocol6in1);
+    assert(reading.sensor_type == 2);
+    assert(
+        (reading.fields & (BresserFieldTemp | BresserFieldHumidity)) ==
+        (BresserFieldTemp | BresserFieldHumidity));
+    assert(!(reading.fields & (BresserFieldWind | BresserFieldUv)));
+
+    memcpy(type_frame, frame_6in1, sizeof(type_frame));
+    type_frame[6] = 0x30; /* pool thermometer, channel 0 */
+    build_frame_from_body(type_frame);
+    proto = bresser_decode_packet(type_frame, &reading);
+    assert(proto == BresserProtocol6in1);
+    assert(reading.sensor_type == 3);
+    assert(reading.fields & BresserFieldTemp);
+    assert(!(reading.fields & (BresserFieldHumidity | BresserFieldWind)));
+
+    memcpy(type_frame, frame_6in1, sizeof(type_frame));
+    type_frame[6] = 0x40; /* soil sensor, channel 0 */
+    type_frame[14] = 0x08; /* moisture index 8 -> 47% */
+    build_frame_from_body(type_frame);
+    proto = bresser_decode_packet(type_frame, &reading);
+    assert(proto == BresserProtocol6in1);
+    assert(reading.sensor_type == 4);
+    assert(reading.fields & BresserFieldSoilMoisture);
+    assert(reading.soil_moisture_pct == 47);
+    assert(!(reading.fields & (BresserFieldHumidity | BresserFieldWind | BresserFieldUv)));
+
+    memcpy(type_frame, frame_6in1, sizeof(type_frame));
+    type_frame[6] = 0x50; /* leak sensor, channel 0 */
+    build_frame_from_body(type_frame);
+    proto = bresser_decode_packet(type_frame, &reading);
+    assert(proto == BresserProtocol6in1);
+    assert(reading.sensor_type == 5);
+    assert(reading.fields & (BresserFieldTemp | BresserFieldHumidity));
+    assert(!(reading.fields & BresserFieldWind));
+
+    /* A valid-digest 6-in-1 frame with no usable fields is rejected. */
+    uint8_t zero_fields[BRESSER_PACKET_LEN];
+    memcpy(zero_fields, frame_6in1, sizeof(zero_fields));
+    zero_fields[7] = 0x00;
+    zero_fields[8] = 0x00;
+    zero_fields[9] = 0x00;
+    zero_fields[10] = 0xAA;
+    zero_fields[11] = 0x00;
+    zero_fields[12] = 0xFF;
+    zero_fields[13] = 0x8F;
+    zero_fields[14] = 0xFF;
+    zero_fields[15] = 0x00;
+    zero_fields[16] = 0xF0;
+    build_frame_from_body(zero_fields);
+    assert(bresser_decode_packet(zero_fields, &reading) == BresserProtocolNone);
+
+    /* Known normal 5-in-1 weather station frame (rtl_433 reference). */
+    proto = bresser_decode_packet(frame_5in1_full, &reading);
+    assert(proto == BresserProtocol5in1);
+    assert(reading.id == 0x6c);
+    assert(reading.sensor_type == 0);
+    assert(reading.temp_c > 14.6f && reading.temp_c < 14.8f);
+    assert(reading.humidity == 82);
+    assert(reading.rain_mm > 3.9f && reading.rain_mm < 4.1f);
+    assert(reading.fields & BresserFieldWind);
+    assert(reading.wind_dir_deg > 337.4f && reading.wind_dir_deg < 337.6f);
 
     /* Known 5-in-1 professional rain gauge frame. */
     proto = bresser_decode_packet(frame_5in1, &reading);
