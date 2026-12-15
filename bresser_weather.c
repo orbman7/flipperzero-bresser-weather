@@ -19,9 +19,10 @@
 
 #define TAG "BresserWeather"
 
-#define SENSOR_MAX 8
-#define STALE_MS   (10 * 60 * 1000)
-#define REFRESH_MS 500
+#define SENSOR_MAX        8
+#define PENDING_FRAME_MAX 8
+#define STALE_MS          (10 * 60 * 1000)
+#define REFRESH_MS        500
 
 #define BRESSER_FREQUENCY 868300000u
 
@@ -65,6 +66,12 @@ typedef struct {
 } Sensor;
 
 typedef struct {
+    BresserReading reading;
+    float rssi;
+    bool is_new;
+} PendingFrame;
+
+typedef struct {
     Gui* gui;
     ViewDispatcher* dispatcher;
     View* view_main;
@@ -76,9 +83,6 @@ typedef struct {
 
     volatile int32_t last_rssi_dbm;
     volatile bool blink_on;
-    volatile uint32_t packets_seen;
-    volatile uint32_t decode_errors;
-    volatile uint32_t fifo_errors;
 
     FuriThread* rx_thread;
     volatile bool rx_running;
@@ -89,13 +93,11 @@ typedef struct {
     uint8_t selected;
     uint8_t list_reading;
     uint32_t frames_total;
-    uint32_t last_frame_tick;
-    bool have_frame;
 
-    bool frame_event_pending;
-    BresserReading pending_reading;
-    float pending_rssi;
-    bool pending_is_new;
+    PendingFrame pending_frames[PENDING_FRAME_MAX];
+    uint8_t pending_head;
+    uint8_t pending_tail;
+    uint8_t pending_count;
 } App;
 
 #define EVENT_FRAME 1
@@ -277,13 +279,14 @@ static void format_list_value(const Sensor* sensor, uint8_t mode, char* out, siz
         }
         break;
     case ListReadingStatus: {
-        char rssi[12];
-        if(sensor->rssi > -200.0f && sensor->rssi < 0.0f) {
-            snprintf(rssi, sizeof(rssi), "%4.0fdBm", (double)sensor->rssi);
+        const char* batt = sensor->battery_ok ? "OK" : "LO";
+        if(sensor->rssi > -99.5f && sensor->rssi < 0.0f) {
+            snprintf(out, size, "%s %3.0fdBm", batt, (double)sensor->rssi);
+        } else if(sensor->rssi > -200.0f && sensor->rssi <= -99.5f) {
+            snprintf(out, size, "%s%4.0fdBm", batt, (double)sensor->rssi);
         } else {
-            snprintf(rssi, sizeof(rssi), "%4s%s", "--", "dBm");
+            snprintf(out, size, "%s %3s%s", batt, "--", "dBm");
         }
-        snprintf(out, size, "%-3s%s", sensor->battery_ok ? "OK" : "LOW", rssi);
         break;
     }
     default:
@@ -315,14 +318,14 @@ static void draw_sensor_row(
         snprintf(
             line,
             sizeof(line),
-            "%c %-8s %s%s",
+            "%c %-8s%s%s",
             sensor->protocol == BresserProtocol6in1 ? '6' : '5',
             id,
             temp,
             hum);
     } else {
         format_list_value(sensor, reading_mode, value, sizeof(value));
-        int pad = 11 - (int)strlen(value);
+        int pad = 10 - (int)strlen(value);
         if(pad < 1) pad = 1;
         snprintf(
             line,
@@ -747,8 +750,6 @@ static bool apply_reading(App* app, const BresserReading* reading, float rssi) {
     sensor->last_seen = furi_get_tick();
     sensor->frames++;
     app->frames_total++;
-    app->last_frame_tick = sensor->last_seen;
-    app->have_frame = true;
 
     furi_mutex_release(app->mutex);
     return is_new;
@@ -758,7 +759,6 @@ static void handle_packet(App* app, const uint8_t* packet, float rssi) {
     BresserReading reading;
     BresserProtocol protocol = bresser_decode_packet(packet, &reading);
     if(protocol == BresserProtocolNone) {
-        app->decode_errors++;
         return;
     }
 
@@ -767,10 +767,16 @@ static void handle_packet(App* app, const uint8_t* packet, float rssi) {
     /* Do not log or notify from the Sub-GHz worker thread: its stack is
      * small, and float formatting there can overflow it. */
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    app->pending_reading = reading;
-    app->pending_rssi = rssi;
-    app->pending_is_new = is_new;
-    app->frame_event_pending = true;
+    if(app->pending_count >= PENDING_FRAME_MAX) {
+        app->pending_head = (uint8_t)((app->pending_head + 1) % PENDING_FRAME_MAX);
+        app->pending_count--;
+    }
+    PendingFrame* pending = &app->pending_frames[app->pending_tail];
+    pending->reading = reading;
+    pending->rssi = rssi;
+    pending->is_new = is_new;
+    app->pending_tail = (uint8_t)((app->pending_tail + 1) % PENDING_FRAME_MAX);
+    app->pending_count++;
     furi_mutex_release(app->mutex);
 
     view_dispatcher_send_custom_event(app->dispatcher, EVENT_FRAME);
@@ -780,42 +786,41 @@ static bool custom_event_callback(void* context, uint32_t event) {
     App* app = context;
     if(event != EVENT_FRAME) return false;
 
-    BresserReading reading;
-    float rssi;
-    bool is_new;
-    bool have = false;
+    while(true) {
+        PendingFrame pending;
+        bool have = false;
 
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    if(app->frame_event_pending) {
-        reading = app->pending_reading;
-        rssi = app->pending_rssi;
-        is_new = app->pending_is_new;
-        app->frame_event_pending = false;
-        have = true;
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        if(app->pending_count > 0) {
+            pending = app->pending_frames[app->pending_head];
+            app->pending_head = (uint8_t)((app->pending_head + 1) % PENDING_FRAME_MAX);
+            app->pending_count--;
+            have = true;
+        }
+        furi_mutex_release(app->mutex);
+
+        if(!have) break;
+
+        if(pending.is_new) {
+            notification_message(app->notifications, &sequence_blink_green_100);
+        }
+
+        /* Integer-only log keeps the stack usage predictable. */
+        FURI_LOG_I(
+            TAG,
+            "%s id=%08lX type=%u ch=%u T10=%ld H=%u W10=%ld/%ld dir=%ld rain10=%ld rssi=%ld",
+            bresser_protocol_name(pending.reading.protocol),
+            (unsigned long)pending.reading.id,
+            pending.reading.sensor_type,
+            pending.reading.channel,
+            (long)(pending.reading.temp_c * 10.0f),
+            pending.reading.humidity,
+            (long)(pending.reading.wind_avg_ms * 10.0f),
+            (long)(pending.reading.wind_gust_ms * 10.0f),
+            (long)pending.reading.wind_dir_deg,
+            (long)(pending.reading.rain_mm * 10.0f),
+            (long)pending.rssi);
     }
-    furi_mutex_release(app->mutex);
-
-    if(!have) return true;
-
-    if(is_new) {
-        notification_message(app->notifications, &sequence_blink_green_100);
-    }
-
-    /* Integer-only log keeps the stack usage predictable. */
-    FURI_LOG_I(
-        TAG,
-        "%s id=%08lX type=%u ch=%u T10=%ld H=%u W10=%ld/%ld dir=%ld rain10=%ld rssi=%ld",
-        bresser_protocol_name(reading.protocol),
-        (unsigned long)reading.id,
-        reading.sensor_type,
-        reading.channel,
-        (long)(reading.temp_c * 10.0f),
-        reading.humidity,
-        (long)(reading.wind_avg_ms * 10.0f),
-        (long)(reading.wind_gust_ms * 10.0f),
-        (long)reading.wind_dir_deg,
-        (long)(reading.rain_mm * 10.0f),
-        (long)rssi);
     return true;
 }
 
@@ -904,7 +909,6 @@ static int32_t rx_thread_callback(void* context) {
         uint8_t status = cc1101_rx_bytes_status();
         if(status & 0x80) {
             /* RX FIFO overflow: restart the packet engine. */
-            app->fifo_errors++;
             furi_hal_subghz_flush_rx();
         } else if((status & 0x7f) >= 29) {
             /* 27-byte fixed packet + RSSI + LQI appended by the packet engine. */
@@ -913,7 +917,6 @@ static int32_t rx_thread_callback(void* context) {
             if(packet[0] == 0xD4) {
                 int8_t rssi_raw = (int8_t)packet[27];
                 float rssi = (float)rssi_raw * 0.5f - 74.0f;
-                app->packets_seen++;
                 handle_packet(app, &packet[1], rssi);
             } else {
                 furi_hal_subghz_flush_rx();
@@ -975,7 +978,6 @@ static void clear_sensors(App* app) {
     app->sensor_count = 0;
     app->selected = 0;
     app->frames_total = 0;
-    app->have_frame = false;
     furi_mutex_release(app->mutex);
 }
 

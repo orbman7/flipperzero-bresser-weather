@@ -91,7 +91,9 @@ static bool decode_6in1(const uint8_t* msg, BresserReading* out) {
     uint8_t i7 = (uint8_t)~msg[7];
     uint8_t i8 = (uint8_t)~msg[8];
     uint8_t i9 = (uint8_t)~msg[9];
-    bool wind_ok = (i7 <= 0x99) && (i8 <= 0x99) && (i9 <= 0x99);
+    bool wind_ok = bcd_nibbles_valid(i7, 2) && bcd_nibbles_valid(i8, 2) &&
+                   bcd_nibbles_valid(i9, 2) && bcd_nibbles_valid(msg[10], 2) &&
+                   ((msg[11] >> 4) & 0x0f) <= 9;
     if(wind_ok && (type == 0 || type == 1)) {
         int gust_raw = (i7 >> 4) * 100 + (i7 & 0x0f) * 10 + (i8 >> 4);
         int avg_raw = (i9 >> 4) * 100 + (i9 & 0x0f) * 10 + (i8 & 0x0f);
@@ -108,7 +110,7 @@ static bool decode_6in1(const uint8_t* msg, BresserReading* out) {
         uint8_t i12 = (uint8_t)~msg[12];
         uint8_t i13 = (uint8_t)~msg[13];
         uint8_t i14 = (uint8_t)~msg[14];
-        if(i12 <= 0x99 && i13 <= 0x99 && i14 <= 0x99) {
+        if(bcd_nibbles_valid(i12, 2) && bcd_nibbles_valid(i13, 2) && bcd_nibbles_valid(i14, 2)) {
             int rain_raw = (i12 >> 4) * 100000 + (i12 & 0x0f) * 10000 + (i13 >> 4) * 1000 +
                            (i13 & 0x0f) * 100 + (i14 >> 4) * 10 + (i14 & 0x0f);
             out->rain_mm = rain_raw * 0.1f;

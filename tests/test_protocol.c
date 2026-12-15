@@ -102,6 +102,35 @@ int main(void) {
     assert(proto == BresserProtocol6in1);
     assert(!(reading.fields & BresserFieldUv));
 
+    /* Invalid BCD nibble in wind speed must not set the wind field. */
+    uint8_t bad_wind[BRESSER_PACKET_LEN];
+    memcpy(bad_wind, frame_6in1, sizeof(bad_wind));
+    bad_wind[7] = 0x70; /* ~0x8F has an invalid low nibble */
+    build_frame_from_body(bad_wind);
+    proto = bresser_decode_packet(bad_wind, &reading);
+    assert(proto == BresserProtocol6in1);
+    assert(!(reading.fields & BresserFieldWind));
+    assert(reading.fields & BresserFieldTemp);
+
+    /* Invalid BCD nibble in wind direction must not set the wind field. */
+    memcpy(bad_wind, frame_6in1, sizeof(bad_wind));
+    bad_wind[10] = 0xAA;
+    build_frame_from_body(bad_wind);
+    proto = bresser_decode_packet(bad_wind, &reading);
+    assert(proto == BresserProtocol6in1);
+    assert(!(reading.fields & BresserFieldWind));
+
+    /* Invalid BCD nibble in rain must not set the rain field. */
+    uint8_t bad_rain[BRESSER_PACKET_LEN];
+    memcpy(bad_rain, frame_6in1, sizeof(bad_rain));
+    bad_rain[16] = 0xF1; /* rain frame flag */
+    bad_rain[12] = 0x70; /* ~0x8F has an invalid low nibble */
+    build_frame_from_body(bad_rain);
+    proto = bresser_decode_packet(bad_rain, &reading);
+    assert(proto == BresserProtocol6in1);
+    assert(!(reading.fields & BresserFieldRain));
+    assert(reading.fields & BresserFieldWind);
+
     /* Known 5-in-1 professional rain gauge frame. */
     proto = bresser_decode_packet(frame_5in1, &reading);
     printf(
